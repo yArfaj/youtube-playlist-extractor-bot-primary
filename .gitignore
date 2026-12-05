@@ -1,0 +1,62 @@
+# Environment files
+.env
+.env.*
+
+# Python files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Bot specific files
+bot.lock
+
+# YouTube session cookies — NEVER commit these
+cookies.txt
+*cookies*.txt
+
+# Vercel local project metadata
+.vercel/
+
+# Virtual environment
+venv/
+ENV/
+env/
+env.bak/
+
+# IDE files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Logs
+*.log
+logs/
+
+# Linter / formatter caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+
+*secure*.*
+.vercel
+.env*

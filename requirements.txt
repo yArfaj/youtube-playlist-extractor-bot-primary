@@ -1,0 +1,29 @@
+# ---------------------------------------------------------------------------
+# YouTube Playlist Extractor Telegram Bot — runtime dependencies.
+# Pinned to compatible minors; bump intentionally.
+# ---------------------------------------------------------------------------
+
+# Telegram bot framework (async, v21+ API).
+python-telegram-bot>=21.0,<22
+
+# YouTube playlist + video metadata extraction (replaces pytube).
+# [default] adds yt-dlp-ejs (YouTube player challenges, with deno). The
+# YouTube download workflow always upgrades to the newest release.
+yt-dlp[default]>=2026.11.23
+
+# HTTP server used for the webhook endpoint and health checks.
+aiohttp>=3.9,<4
+
+# Loads TELEGRAM_BOT_TOKEN (and friends) from a local .env file.
+python-dotenv>=1.0.0
+
+# Bundled static ffmpeg for the video speed feature (Vercel has none).
+imageio-ffmpeg>=0.5
+
+# MTProto file transfer (2 GB instead of the Bot API's 20/50 MB) for long
+# videos; cryptg makes its encryption fast enough for 200 MB files.
+telethon>=1.36,<2
+cryptg>=0.4
+
+# Encrypts per-user YouTube cookies at rest (services/cookie_store.py).
+cryptography>=42.0

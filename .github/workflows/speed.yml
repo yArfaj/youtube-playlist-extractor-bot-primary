@@ -1,0 +1,271 @@
+# Runs one video speed/trim/compress job for videos too large for Vercel (up to 2 GB).
+# Dispatched by the bot (utils/github_dispatch.py); never run by hand.
+#
+# Long jobs are split across runners so every job finishes in under 30 minutes
+# (CLAUDE.md, "the equation"): `prepare` downloads the video and either finishes
+# it alone (trims, short jobs) or plans N chunks; N `encode` runners encode one
+# chunk each at the same time while `audio` encodes the sound; `finish` joins
+# them without re-encoding and sends the result. See handlers/video_chunk_jobs.py.
+#
+# The repository is public, so anyone can read these logs and download the
+# artifacts: the job input is sealed (utils/job_seal.py), the user's ids are
+# masked in the logs, and the videos between runners are encrypted
+# (scripts/artifact.sh, keyed off the bot token) and deleted at the end.
+name: Video job
+
+on:
+  workflow_dispatch:
+    inputs:
+      # The whole VideoJob, sealed (utils/job_seal.py).
+      job: { required: true, type: string }
+      # "1" when the source is a YouTube link (no user data here).
+      youtube: { required: false, type: string, default: "0" }
+
+run-name: Video job
+
+permissions:
+  contents: read
+  actions: write # delete this run's artifacts (the user's video) when done
+
+env:
+  # The job travels as an env var, never interpolated into a script.
+  JOB: ${{ inputs.job }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      chunks: ${{ steps.prepare.outputs.chunks }}
+      status: ${{ steps.prepare.outputs.status }}
+    env:
+      # A YouTube link as the source (file_id "yt:<id>:<height>"): YouTube
+      # bot-checks GitHub's addresses, so the download goes out through a
+      # free Cloudflare WARP proxy (CLAUDE.md, "تنزيل مقاطع يوتيوب").
+      YOUTUBE: ${{ inputs.youtube == '1' }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      # ~20 s to install and connect: runs in the background meanwhile.
+      - name: Start Cloudflare WARP (YouTube only, background)
+        if: env.YOUTUBE == 'true'
+        run: nohup bash scripts/start_warp.sh > /tmp/warp.log 2>&1 &
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: denoland/setup-deno@v2
+        if: env.YOUTUBE == 'true'
+        with: { deno-version: v2.x }
+      # YouTube changes weekly: always the newest yt-dlp for its links.
+      - run: pip install -r requirements.txt ${{ env.YOUTUBE == 'true' && '&& pip install -U "yt-dlp[default]"' || '' }}
+      - name: Wait for WARP
+        id: warp
+        if: env.YOUTUBE == 'true'
+        run: |
+          for i in $(seq 1 120); do
+            if curl -s -m 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -q warp=on; then
+              echo "WARP ready after ${i}s"
+              echo "proxy=socks5://127.0.0.1:40000" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::warning::WARP did not connect; downloading without it"
+          cat /tmp/warp.log
+      - name: Download, and process here or plan chunks
+        id: prepare
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          # Optional: the user's stored cookies are the download's last resort.
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          YTDLP_PROXY: ${{ steps.warp.outputs.proxy }}
+        run: python scripts/run_speed_job.py prepare
+      - name: Seal the source and the plan
+        if: steps.prepare.outputs.chunks != '[]'
+        env:
+          ARTIFACT_KEY: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          bash scripts/artifact.sh seal sealed/source.bin work source.mp4 job.json
+          bash scripts/artifact.sh seal sealed/plan.bin work job.json
+      - name: Share the source with the chunk runners
+        if: steps.prepare.outputs.chunks != '[]'
+        uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: sealed/source.bin
+          retention-days: 1
+          compression-level: 0
+      - name: Share the plan with the finishing runner
+        if: steps.prepare.outputs.chunks != '[]'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          path: sealed/plan.bin
+          retention-days: 1
+
+  encode:
+    needs: prepare
+    if: needs.prepare.outputs.chunks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: true
+      matrix:
+        chunk: ${{ fromJSON(needs.prepare.outputs.chunks) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      # Only ffmpeg is needed here (no Telegram libraries): starts faster.
+      - run: pip install python-dotenv "imageio-ffmpeg>=0.5"
+      - uses: actions/download-artifact@v4
+        with: { name: source, path: sealed }
+      - name: Open the source
+        env:
+          ARTIFACT_KEY: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: bash scripts/artifact.sh open sealed/source.bin work
+      - name: Encode chunk ${{ matrix.chunk }}
+        run: python scripts/run_speed_job.py encode ${{ matrix.chunk }}
+      - name: Seal the chunk
+        env:
+          ARTIFACT_KEY: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: bash scripts/artifact.sh seal sealed/chunk-${{ matrix.chunk }}.bin work/chunks .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: sealed/chunk-${{ matrix.chunk }}.bin
+          retention-days: 1
+          compression-level: 0
+
+  audio:
+    needs: prepare
+    if: needs.prepare.outputs.chunks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      # Only ffmpeg is needed here (no Telegram libraries): starts faster.
+      - run: pip install python-dotenv "imageio-ffmpeg>=0.5"
+      - uses: actions/download-artifact@v4
+        with: { name: source, path: sealed }
+      - name: Open the source
+        env:
+          ARTIFACT_KEY: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: bash scripts/artifact.sh open sealed/source.bin work
+      - name: Encode the sound
+        run: python scripts/run_speed_job.py audio
+      - name: Seal the sound
+        env:
+          ARTIFACT_KEY: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          if [ -f work/audio.m4a ]; then
+            bash scripts/artifact.sh seal sealed/audio.bin work audio.m4a
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio
+          path: sealed/audio.bin
+          if-no-files-found: ignore # silent videos have none
+          retention-days: 1
+          compression-level: 0
+
+  finish:
+    needs: [prepare, encode, audio]
+    if: needs.prepare.outputs.chunks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with: { name: plan, path: sealed }
+      - uses: actions/download-artifact@v4
+        with: { pattern: chunk-*, path: sealed, merge-multiple: true }
+      - uses: actions/download-artifact@v4
+        continue-on-error: true # silent videos have no audio artifact
+        with: { name: audio, path: sealed }
+      - name: Open the plan, the chunks and the sound
+        env:
+          ARTIFACT_KEY: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          bash scripts/artifact.sh open sealed/plan.bin work
+          for chunk in sealed/chunk-*.bin; do
+            bash scripts/artifact.sh open "$chunk" work/chunks
+          done
+          if [ -f sealed/audio.bin ]; then
+            bash scripts/artifact.sh open sealed/audio.bin work
+          fi
+      - name: Join the chunks and send the result
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: python scripts/run_speed_job.py finish
+
+  fail:
+    # Prepare's artifact upload, a chunk, the sound or the join failed, or the
+    # run was cancelled. (When prepare's own script fails it tells the user
+    # itself and writes no chunks, so this is skipped.)
+    needs: [prepare, encode, audio, finish]
+    if: >-
+      (failure() || cancelled())
+      && needs.prepare.outputs.chunks != ''
+      && needs.prepare.outputs.chunks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { name: plan, path: sealed }
+      - name: Open the plan
+        env:
+          ARTIFACT_KEY: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          if [ -f sealed/plan.bin ]; then
+            bash scripts/artifact.sh open sealed/plan.bin work
+          fi
+      - name: Tell the user
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          STATUS_MESSAGE_ID: ${{ needs.prepare.outputs.status }}
+        run: python scripts/run_speed_job.py fail
+
+  cleanup:
+    # Never keep the user's video around: delete this run's artifacts. (So a
+    # failed run cannot be re-run from the Actions page; the user resends.)
+    needs: [prepare, encode, audio, finish, fail]
+    if: always() && needs.prepare.outputs.chunks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --paginate -q '.artifacts[].id' |
+            xargs -r -I{} gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/{}"

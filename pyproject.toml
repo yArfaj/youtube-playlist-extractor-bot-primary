@@ -1,0 +1,18 @@
+# ---------------------------------------------------------------------------
+# Tooling configuration (formatter + linter). Runtime deps live in
+# requirements.txt so the project stays pip-installable without PEP 621.
+# ---------------------------------------------------------------------------
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+# E,F: pyflakes/pycodestyle; I: isort; B: bugbear; UP: pyupgrade; SIM: simplify.
+select = ["E", "F", "I", "B", "UP", "SIM"]
+# Line-length is enforced by black; let ruff stay out of it.
+ignore = ["E501"]

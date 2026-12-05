@@ -1,0 +1,17 @@
+# Keep the serverless bundle small — none of this is needed at runtime.
+.env
+.env.*
+cookies.txt
+*cookies*.txt
+venv/
+__pycache__/
+*.py[cod]
+.git/
+.idea/
+.vscode/
+.DS_Store
+*.log
+
+# Tooling-only config (black/ruff) — no [project] table, so hiding it
+# makes Vercel's Python builder install from requirements.txt instead.
+pyproject.toml
