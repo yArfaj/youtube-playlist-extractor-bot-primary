@@ -24,6 +24,7 @@ can be inspected in the real serverless environment.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import os
@@ -188,9 +189,17 @@ class AudioService:
 
     def _fit(self, path: Path, duration: float, max_bytes: int, allow_mtproto: bool) -> AudioFile:
         """Return the track as it is if it fits, else re-encoded to fit."""
+        if path.suffix != ".m4a":
+            # The HLS stream arrives as raw AAC (ADTS): copy it into a real
+            # m4a (seconds, no quality change) so players read its length.
+            remuxed = path.with_suffix(".m4a")
+            _remux_m4a(path, remuxed)
+            path.unlink(missing_ok=True)
+            path = remuxed
+            duration = 0  # HLS durations are estimates: read the file's own
         size = path.stat().st_size
         if size <= max_bytes:
-            return AudioFile(path, size, int(duration))
+            return AudioFile(path, size, int(duration or _probe_duration(path)))
         if not duration:
             duration = _probe_duration(path)
         kbps, channels = _fit_bitrate(duration, max_bytes)
@@ -282,9 +291,12 @@ class AudioService:
     ) -> dict[str, Any]:
         """yt-dlp options for a fast, single-file, conversion-free download."""
         options: dict[str, Any] = {
-            # YouTube's own AAC/m4a stream, no conversion. The original mix
+            # YouTube's own AAC, no conversion. 234 is the HLS copy of it
+            # (~130 kbit/s): through WARP on GitHub runners the plain HTTPS
+            # file (140) gets "HTTP Error 403", the HLS stream passes (as
+            # the video downloads' HLS picture does). Then the original mix
             # first: the "-drc" copies squash the dynamic range.
-            "format": "bestaudio[ext=m4a][format_id!*=drc]/bestaudio[ext=m4a]/140",
+            "format": "234/bestaudio[ext=m4a][format_id!*=drc]/bestaudio[ext=m4a]/140/233",
             "outtmpl": str(Path(dest_dir) / "%(id)s.%(ext)s"),
             "noplaylist": True,
             "quiet": True,
@@ -297,6 +309,10 @@ class AudioService:
             "fragment_retries": 5,
             "socket_timeout": 20,
         }
+        with contextlib.suppress(Exception):
+            from services.video_speed_service import _ffmpeg_exe
+
+            options["ffmpeg_location"] = _ffmpeg_exe()
 
         clients = player_client or os.environ.get("YTDLP_PLAYER_CLIENT")
         if clients:
@@ -371,6 +387,34 @@ def _encode_aac(source: Path, dest: Path, kbps: int, channels: int) -> None:
         raise AudioDownloadError("audio re-encode timed out") from exc
     if result.returncode != 0 or not dest.exists():
         raise AudioDownloadError(f"audio re-encode failed: {result.stderr[-300:]}")
+
+
+def _remux_m4a(source: Path, dest: Path) -> None:
+    """Copy ``source``'s sound into an m4a container (no re-encode)."""
+    from services.video_speed_service import _ffmpeg_exe
+
+    command = [
+        _ffmpeg_exe(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+        "-map",
+        "0:a:0",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(dest),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired as exc:
+        raise AudioDownloadError("audio remux timed out") from exc
+    if result.returncode != 0 or not dest.exists():
+        raise AudioDownloadError(f"audio remux failed: {result.stderr[-300:]}")
 
 
 def _probe_duration(path: Path) -> float:
