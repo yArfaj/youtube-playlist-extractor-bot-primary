@@ -70,6 +70,9 @@ CONVERT_ENDPOINT_PATH = "/api/convert"
 # The GitHub Actions workflow that converts a whole playlist.
 AUDIO_WORKFLOW = "audio.yml"
 
+# Telegram's caption limit (characters).
+_CAPTION_LIMIT = 1024
+
 # Marker YouTube uses when it rejects an unauthenticated / expired session.
 _AUTH_ERROR_MARKER = "sign in to confirm"
 
@@ -478,8 +481,9 @@ async def _send_one_audio(
 ) -> _Outcome:
     """Upload one prepared track; notify the user on failure."""
     safe_title = truncate_text(sanitize_text_for_telegram(video.title), 100)
-    safe_channel = truncate_text(sanitize_text_for_telegram(video.channel), 60)
-    caption = f"🎧 {idx}/{total}"
+    # The title exactly as on YouTube, then the channel (plain text: no
+    # parse mode, so nothing in a title is read as formatting).
+    caption = f"{video.title.strip()}\n\n{video.channel.strip()}"[:_CAPTION_LIMIT]
 
     audio: AudioFile | None = None
     try:
@@ -492,8 +496,8 @@ async def _send_one_audio(
                 chat_id,
                 named,
                 caption=caption,
-                title=safe_title,
-                performer=safe_channel,
+                title=video.title,
+                performer=video.channel,
                 duration=audio.duration,
             )
         else:
@@ -502,8 +506,8 @@ async def _send_one_audio(
                     chat_id=chat_id,
                     audio=audio_stream,
                     filename=named.name,
-                    title=safe_title,
-                    performer=safe_channel,
+                    title=video.title,
+                    performer=video.channel,
                     duration=audio.duration or None,
                     caption=caption,
                     connect_timeout=20,

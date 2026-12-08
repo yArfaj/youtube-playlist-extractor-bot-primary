@@ -232,5 +232,6 @@ async def send_audio(
             DocumentAttributeFilename(path.name),
         ],
         mime_type="audio/mp4",
+        parse_mode=None,  # the caption is plain text, as the Bot API sends it
     )
     return message.id
