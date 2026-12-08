@@ -211,3 +211,26 @@ async def send_video(
         mime_type="video/mp4",
     )
     return message.id
+
+
+async def send_audio(
+    chat_id: int, path: Path, *, caption: str, title: str, performer: str, duration: int
+) -> int:
+    """Upload ``path`` to ``chat_id`` as an audio track; return its message id."""
+    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeFilename
+
+    client = await _get_client()
+    file = path
+    if path.stat().st_size > _BIG_FILE_BYTES:
+        file = await _parallel_upload(client, path)
+    message = await client.send_file(
+        chat_id,
+        file,
+        caption=caption,
+        attributes=[
+            DocumentAttributeAudio(duration=duration, title=title, performer=performer),
+            DocumentAttributeFilename(path.name),
+        ],
+        mime_type="audio/mp4",
+    )
+    return message.id

@@ -88,6 +88,12 @@ MAX_AUDIO_FILE_BYTES = 48 * 1024 * 1024
 
 # Per-track guards so one stuck download can't kill a whole invocation.
 AUDIO_DOWNLOAD_TIMEOUT_SECONDS = 90
+# Without a serverless time limit (GitHub Actions, local): room for a slow
+# download plus the re-encode of a multi-hour track.
+AUDIO_LONG_TIMEOUT_SECONDS = 900
+# Tracks downloaded/re-encoded ahead while the current one uploads (still
+# sent strictly in order). GitHub runners have 4 cores and the disk.
+AUDIO_PREFETCH_TRACKS = 3
 AUDIO_UPLOAD_TIMEOUT_SECONDS = 60
 
 # Serverless work chaining: stop STARTING new tracks once this much of
@@ -257,6 +263,10 @@ class Messages:
         "🎧 بسم الله نبدأ! جارٍ تحويل {} مقطعاً إلى ملفات صوتية بصيغة m4a "
         "وإرسالها إليك تباعاً وبالترتيب.\n"
         "التحميل يستغرق بعض الوقت، فنرجو منك كريم الصبر..."
+    )
+    AUDIO_QUEUED = (
+        "⏳ استلمنا طلبك! يبدأ تحويل القائمة إلى ملفات صوتية خلال دقيقة تقريباً، "
+        "وتصلك الملفات تباعاً وبالترتيب."
     )
     AUDIO_ITEM_FAILED = "⚠️ نعتذر منك، تعذر تحويل المقطع رقم {}: {}\n🔗 {}"
     AUDIO_ALL_SENT = "✅ تم بحمد الله إرسال {} ملفاً صوتياً (من إجمالي {} مقطعاً في القائمة)!"

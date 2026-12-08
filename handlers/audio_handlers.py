@@ -1,26 +1,28 @@
-"""Playlist → m4a audio conversion flow (per-user cookies, serverless-chained).
+"""Playlist → m4a audio conversion flow.
 
 Entry point is the "convert to audio" button that
 ``handlers.telegram_handlers`` attaches to the links-completion message.
-Downloading and uploading dozens of tracks can never fit inside one
-serverless invocation, so the work runs as a **chain**:
 
-- Each invocation processes tracks sequentially until a time budget is
-  spent, then fires the next invocation through ``utils.self_invoke``
-  (handled by ``POST /api/convert`` in ``api/index.py``).
-- Order is preserved because every link starts exactly where the
-  previous one stopped, and each link processes strictly in-order.
-- On long-running hosts (local polling) there is no time limit, so the
-  same loop simply runs to completion as a background task.
-- If a chain link cannot be fired, the user gets a "resume" button that
-  restarts the chain from the exact track where it stopped.
+Where the work runs:
 
-YouTube requires a signed-in session for media downloads from cloud
-IPs, so every download is authenticated with the **requesting user's
-own cookies** (``services.cookie_store``): the chain refuses to start
-until that user has uploaded a ``cookies.txt``, and their Telegram user
-ID travels through the chain payload so each batch loads exactly — and
-only — their cookie jar.
+- **Vercel with GitHub dispatch configured (the normal case):** YouTube
+  bot-checks Vercel's addresses, so the whole playlist is handed to
+  ``.github/workflows/audio.yml``. The runner downloads through a free
+  Cloudflare WARP proxy with the newest yt-dlp and deno (the same ladder
+  as video downloads), so the user needs no cookies.
+- **Long-running host (local polling):** the same loop runs as a
+  background task; the home connection usually needs no cookies either.
+- **Vercel without dispatch (legacy):** a chain of serverless
+  invocations, each processing tracks until a time budget is spent, then
+  firing the next through ``utils.self_invoke`` (``POST /api/convert``).
+  Downloads then need the requesting user's own cookies.
+
+Tracks are always sent strictly in order. Without a time budget the next
+few tracks download and re-encode while the current one uploads
+(``AUDIO_PREFETCH_TRACKS``). Each track is YouTube's own AAC stream when
+it fits the Bot API's 50 MB, else re-encoded once to the best bitrate
+that fits (``services.audio_service``); tracks too long even for that go
+over MTProto when the host has it.
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import shutil
 import tempfile
 from enum import Enum, auto
 from pathlib import Path
@@ -38,16 +42,20 @@ from telegram.ext import Application, ContextTypes
 
 from config.constants import (
     AUDIO_DOWNLOAD_TIMEOUT_SECONDS,
+    AUDIO_LONG_TIMEOUT_SECONDS,
     AUDIO_MAX_CONSECUTIVE_FAILURES,
+    AUDIO_PREFETCH_TRACKS,
     AUDIO_SEND_DELAY_SECONDS,
     AUDIO_UPLOAD_TIMEOUT_SECONDS,
     Messages,
 )
 from handlers.callback_codec import encode_indexed, fits_limit, indexed_pattern, parse_indexed
-from services import cookie_store
-from services.audio_service import AudioDownloadError, audio_service
+from services import cookie_store, mtproto_service
+from services.audio_service import AudioDownloadError, AudioFile, audio_service
 from services.youtube_service import VideoInfo, youtube_service
+from utils import github_dispatch
 from utils.helpers import sanitize_text_for_telegram, truncate_text
+from utils.job_seal import mask_in_logs
 from utils.self_invoke import can_self_invoke, fire_and_forget_json
 
 logger = logging.getLogger(__name__)
@@ -56,8 +64,11 @@ logger = logging.getLogger(__name__)
 _CONVERT_PREFIX = "c"
 CONVERT_CALLBACK_PATTERN = indexed_pattern(_CONVERT_PREFIX)
 
-# Internal endpoint that runs one batch of the chain (see api/index.py).
+# Internal endpoint that runs one batch of the legacy chain (api/index.py).
 CONVERT_ENDPOINT_PATH = "/api/convert"
+
+# The GitHub Actions workflow that converts a whole playlist.
+AUDIO_WORKFLOW = "audio.yml"
 
 # Marker YouTube uses when it rejects an unauthenticated / expired session.
 _AUTH_ERROR_MARKER = "sign in to confirm"
@@ -67,8 +78,8 @@ class _Outcome(Enum):
     """Result of one track's download + upload attempt."""
 
     OK = auto()
-    FAILED = auto()  # this track only; the chain moves on
-    AUTH_REJECTED = auto()  # cookies expired/rejected; the chain must stop
+    FAILED = auto()  # this track only; the run moves on
+    AUTH_REJECTED = auto()  # cookies expired/rejected; the run must stop
 
 
 # ---------------------------------------------------------------------------
@@ -95,8 +106,18 @@ def _convert_keyboard(
     return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data)]])
 
 
+def _uses_github() -> bool:
+    """Whether this host hands conversions to GitHub Actions."""
+    return bool(os.environ.get("VERCEL")) and github_dispatch.is_configured()
+
+
+def _needs_cookies() -> bool:
+    """Only the legacy Vercel chain downloads from a bot-checked address."""
+    return bool(os.environ.get("VERCEL")) and not github_dispatch.is_configured()
+
+
 # ---------------------------------------------------------------------------
-# Callback handler (button press → start / resume the chain)
+# Callback handler (button press → start / resume)
 # ---------------------------------------------------------------------------
 
 
@@ -114,24 +135,25 @@ async def handle_convert_callback(update: Update, context: ContextTypes.DEFAULT_
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
 
-    # Gate on this user's cookies BEFORE consuming the button, so they
-    # can upload a cookies.txt and simply tap the same button again.
-    try:
-        cookies = await cookie_store.load_cookies(user_id)
-    except cookie_store.CookieStoreError as exc:
-        logger.error("Cookie store unavailable for user %d: %s", user_id, exc)
-        message = (
-            Messages.ERROR_OCCURRED_TRY_AGAIN
-            if cookie_store.is_configured()
-            else Messages.COOKIES_UNAVAILABLE
-        )
-        await context.bot.send_message(chat_id, message)
-        return
-    if cookies is None:
-        await context.bot.send_message(chat_id, Messages.COOKIES_REQUIRED)
-        return
+    if _needs_cookies():
+        # Gate on this user's cookies BEFORE consuming the button, so they
+        # can upload a cookies.txt and simply tap the same button again.
+        try:
+            cookies = await cookie_store.load_cookies(user_id)
+        except cookie_store.CookieStoreError as exc:
+            logger.error("Cookie store unavailable for user %d: %s", user_id, exc)
+            message = (
+                Messages.ERROR_OCCURRED_TRY_AGAIN
+                if cookie_store.is_configured()
+                else Messages.COOKIES_UNAVAILABLE
+            )
+            await context.bot.send_message(chat_id, message)
+            return
+        if cookies is None:
+            await context.bot.send_message(chat_id, Messages.COOKIES_REQUIRED)
+            return
 
-    # Remove the button so a double-tap can't start two parallel chains.
+    # Remove the button so a double-tap can't start two parallel runs.
     with contextlib.suppress(Exception):
         await query.edit_message_reply_markup(reply_markup=None)
 
@@ -141,16 +163,29 @@ async def handle_convert_callback(update: Update, context: ContextTypes.DEFAULT_
         playlist_id,
         start_index,
     )
-    await _launch_chain(context.application, chat_id, user_id, playlist_id, start_index)
+    await _launch(context.application, chat_id, user_id, playlist_id, start_index)
 
 
-async def _launch_chain(
+async def _launch(
     application: Application, chat_id: int, user_id: int, playlist_id: str, start_index: int
 ) -> None:
-    """Kick off batch processing in the right mode for this host."""
+    """Kick off the conversion in the right mode for this host."""
+    if _uses_github():
+        job = {
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "playlist_id": playlist_id,
+            "index": start_index,
+        }
+        if await github_dispatch.dispatch(job, workflow=AUDIO_WORKFLOW):
+            await _notify(application.bot, chat_id, Messages.AUDIO_QUEUED)
+        else:
+            await _send_resume_prompt(application.bot, chat_id, playlist_id, start_index)
+        return
+
     if can_self_invoke():
-        # Serverless: hand the work to a fresh invocation so the webhook
-        # request (this one) can return immediately.
+        # Legacy serverless chain: hand the work to a fresh invocation so
+        # the webhook request (this one) can return immediately.
         fired = await fire_and_forget_json(
             CONVERT_ENDPOINT_PATH,
             _chain_payload(chat_id, user_id, playlist_id, start_index, sent=0),
@@ -175,7 +210,7 @@ async def _launch_chain(
 
 
 # ---------------------------------------------------------------------------
-# Batch runner (called by /api/convert on Vercel, or inline locally)
+# Batch runner (GitHub Actions, /api/convert on Vercel, or inline locally)
 # ---------------------------------------------------------------------------
 
 
@@ -191,42 +226,74 @@ async def run_audio_batches(
 ) -> None:
     """Send playlist tracks as m4a files, starting at ``start_index``.
 
-    Processes strictly in order, authenticating every download with
-    ``user_id``'s own cookies. With a ``time_budget`` (serverless) it
-    stops starting new tracks once the budget elapses and fires the next
-    chain link; with ``None`` (long-running host) it runs to completion.
+    Processes strictly in order. With a ``time_budget`` (legacy
+    serverless chain) it stops starting new tracks once the budget
+    elapses and fires the next chain link, one track at a time; with
+    ``None`` it runs to completion and prepares the next tracks while
+    the current one uploads.
     """
     started_at = monotonic()
+    require_cookies = time_budget is not None and _needs_cookies()
 
-    cookies = await _load_cookies_or_notify(bot, chat_id, user_id, playlist_id, start_index)
-    if cookies is None:
+    cookies = await _load_cookies(bot, chat_id, user_id, playlist_id, start_index, require_cookies)
+    if cookies is False:
         return
 
     try:
         videos = await youtube_service.get_playlist_videos(playlist_id)
     except Exception as exc:  # noqa: BLE001 — yt-dlp raises many types
-        logger.error("Audio chain: playlist reload failed for %s: %s", playlist_id, exc)
+        logger.error("Audio run: playlist reload failed for %s: %s", playlist_id, exc)
         videos = []
     if not videos:
         await _notify(bot, chat_id, Messages.PLAYLIST_DATA_NOT_FOUND)
         return
 
+    # Public GitHub logs: nothing there may show what the user listens to.
+    mask_in_logs(*(video.url for video in videos), *(_video_id(video.url) for video in videos))
+
     total = len(videos)
     if start_index == 0 and sent_so_far == 0:
         await _notify(bot, chat_id, Messages.AUDIO_CONVERSION_STARTED.format(total))
 
-    cookie_path = _materialise_cookies(user_id, cookies)
+    use_mtproto = mtproto_service.is_configured()
+    if use_mtproto:
+        with contextlib.suppress(Exception):
+            await mtproto_service.warm_up()
+    prefetch = 1 if time_budget is not None else AUDIO_PREFETCH_TRACKS
+    timeout = (
+        AUDIO_DOWNLOAD_TIMEOUT_SECONDS if time_budget is not None else AUDIO_LONG_TIMEOUT_SECONDS
+    )
+
+    cookie_path = _materialise_cookies(user_id, cookies) if cookies else None
+    work_root = Path(tempfile.mkdtemp(prefix="audio_"))
+    pending: dict[int, asyncio.Task[AudioFile]] = {}
     sent = sent_so_far
     index = start_index
     consecutive_failures = 0
+
+    def fill_window() -> None:
+        for ahead in range(index, min(total, index + prefetch)):
+            if ahead not in pending:
+                pending[ahead] = asyncio.create_task(
+                    _prepare_track(
+                        videos[ahead], ahead, work_root, cookie_path, use_mtproto, timeout
+                    )
+                )
 
     try:
         while index < total:
             if time_budget is not None and monotonic() - started_at > time_budget:
                 break  # Out of time — hand the rest to the next chain link.
 
+            fill_window()
             outcome = await _send_one_audio(
-                bot, chat_id, videos[index], index + 1, total, str(cookie_path)
+                bot,
+                chat_id,
+                videos[index],
+                index + 1,
+                total,
+                pending.pop(index),
+                stop_on_auth=require_cookies,
             )
             if outcome is _Outcome.AUTH_REJECTED:
                 # The user's cookies no longer work; asking for a fresh
@@ -243,15 +310,20 @@ async def run_audio_batches(
             index += 1
 
             if consecutive_failures >= AUDIO_MAX_CONSECUTIVE_FAILURES:
-                # Likely host-level throttling by YouTube; stop spamming
-                # failure messages and let the user retry later.
+                # Likely YouTube throttling the host; stop spamming failure
+                # messages and let the user retry later from this track.
                 keyboard = _resume_keyboard(playlist_id, index)
                 await _notify(bot, chat_id, Messages.AUDIO_ABORTED_FAILURES, reply_markup=keyboard)
                 return
 
             await asyncio.sleep(AUDIO_SEND_DELAY_SECONDS)
     finally:
-        await _write_back_cookies(user_id, cookie_path, cookies)
+        for task in pending.values():
+            task.cancel()
+        await asyncio.gather(*pending.values(), return_exceptions=True)
+        shutil.rmtree(work_root, ignore_errors=True)
+        if cookie_path is not None and cookies:
+            await _write_back_cookies(user_id, cookie_path, cookies)
 
     if index < total:
         await _continue_chain(bot, chat_id, user_id, playlist_id, index, sent)
@@ -296,21 +368,29 @@ async def _send_resume_prompt(bot: Bot, chat_id: int, playlist_id: str, next_ind
 # ---------------------------------------------------------------------------
 
 
-async def _load_cookies_or_notify(
-    bot: Bot, chat_id: int, user_id: int, playlist_id: str, index: int
-) -> str | None:
-    """Fetch the user's cookies; message them (with resume) when missing."""
+async def _load_cookies(
+    bot: Bot, chat_id: int, user_id: int, playlist_id: str, index: int, required: bool
+) -> str | None | bool:
+    """The user's cookies, ``None`` if absent (and optional), ``False`` to stop.
+
+    Optional cookies are only the download ladder's last rung, so any
+    trouble reading them is logged and ignored.
+    """
+    if not required and not cookie_store.is_configured():
+        return None
     try:
         cookies = await cookie_store.load_cookies(user_id)
     except cookie_store.CookieStoreError as exc:
         logger.error("Cookie store failed for user %d: %s", user_id, exc)
+        if not required:
+            return None
         await _notify(bot, chat_id, Messages.ERROR_OCCURRED_TRY_AGAIN)
-        return None
+        return False
 
-    if cookies is None:
+    if cookies is None and required:
         keyboard = _resume_keyboard(playlist_id, index)
         await _notify(bot, chat_id, Messages.COOKIES_REQUIRED, reply_markup=keyboard)
-        return None
+        return False
     return cookies
 
 
@@ -344,37 +424,83 @@ async def _write_back_cookies(user_id: int, cookie_path: Path, original_text: st
 # ---------------------------------------------------------------------------
 
 
+async def _prepare_track(
+    video: VideoInfo,
+    position: int,
+    work_root: Path,
+    cookiefile: Path | None,
+    use_mtproto: bool,
+    timeout: float,
+) -> AudioFile:
+    """Download (and if needed re-encode) one track into its own folder."""
+    track_dir = work_root / f"{position:04d}"
+    track_dir.mkdir(parents=True, exist_ok=True)
+    return await asyncio.wait_for(
+        audio_service.download_m4a(
+            video.url,
+            str(track_dir),
+            cookiefile=str(cookiefile) if cookiefile else None,
+            allow_mtproto=use_mtproto,
+        ),
+        timeout=timeout,
+    )
+
+
 async def _send_one_audio(
-    bot: Bot, chat_id: int, video: VideoInfo, idx: int, total: int, cookiefile: str
+    bot: Bot,
+    chat_id: int,
+    video: VideoInfo,
+    idx: int,
+    total: int,
+    prepared: asyncio.Task[AudioFile],
+    *,
+    stop_on_auth: bool,
 ) -> _Outcome:
-    """Download one track as m4a and upload it; notify the user on failure."""
+    """Upload one prepared track; notify the user on failure."""
     safe_title = truncate_text(sanitize_text_for_telegram(video.title), 100)
     safe_channel = truncate_text(sanitize_text_for_telegram(video.channel), 60)
+    caption = f"🎧 {idx}/{total}"
 
+    audio: AudioFile | None = None
     try:
-        # One temp dir per track: the file is deleted right after upload,
-        # keeping serverless /tmp usage to a single track at a time.
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            audio = await asyncio.wait_for(
-                audio_service.download_m4a(video.url, tmp_dir, cookiefile=cookiefile),
-                timeout=AUDIO_DOWNLOAD_TIMEOUT_SECONDS,
+        audio = await prepared
+        # The filename Telegram shows: numbered so saved files sort in order.
+        named = audio.path.with_name(_audio_filename(safe_title, idx))
+        audio.path.replace(named)
+        if audio.needs_mtproto:
+            await mtproto_service.send_audio(
+                chat_id,
+                named,
+                caption=caption,
+                title=safe_title,
+                performer=safe_channel,
+                duration=audio.duration,
             )
-            with open(audio.path, "rb") as audio_stream:
+        else:
+            with open(named, "rb") as audio_stream:
                 await bot.send_audio(
                     chat_id=chat_id,
                     audio=audio_stream,
-                    filename=_audio_filename(safe_title, idx),
+                    filename=named.name,
                     title=safe_title,
                     performer=safe_channel,
-                    caption=f"🎧 {idx}/{total}",
+                    duration=audio.duration or None,
+                    caption=caption,
                     connect_timeout=20,
                     read_timeout=60,
                     write_timeout=AUDIO_UPLOAD_TIMEOUT_SECONDS,
                 )
-        logger.info("Sent audio %d/%d (%d bytes)", idx, total, audio.size_bytes)
+        logger.info(
+            "Sent audio %d/%d (%d bytes, %s kbit/s%s)",
+            idx,
+            total,
+            audio.size_bytes,
+            audio.kbps or "original",
+            ", MTProto" if audio.needs_mtproto else "",
+        )
         return _Outcome.OK
     except AudioDownloadError as exc:
-        if _AUTH_ERROR_MARKER in str(exc).lower():
+        if stop_on_auth and _AUTH_ERROR_MARKER in str(exc).lower():
             logger.error("Audio %d/%d rejected by YouTube auth: %s", idx, total, exc)
             return _Outcome.AUTH_REJECTED
         logger.error("Audio %d/%d failed: %s", idx, total, exc)
@@ -382,9 +508,18 @@ async def _send_one_audio(
         logger.error("Audio %d/%d timed out: %s", idx, total, exc)
     except Exception as exc:  # noqa: BLE001 — network/Telegram edge cases
         logger.error("Audio %d/%d failed unexpectedly: %s", idx, total, exc)
+    finally:
+        if audio is not None:
+            shutil.rmtree(audio.path.parent, ignore_errors=True)
 
     await _notify(bot, chat_id, Messages.AUDIO_ITEM_FAILED.format(idx, safe_title, video.url))
     return _Outcome.FAILED
+
+
+def _video_id(url: str) -> str:
+    """The 11-character id at the end of a watch URL ("" when absent)."""
+    _, _, tail = url.partition("v=")
+    return tail[:11]
 
 
 def _audio_filename(safe_title: str, idx: int) -> str:
@@ -394,7 +529,7 @@ def _audio_filename(safe_title: str, idx: int) -> str:
 
 
 async def _notify(bot: Bot, chat_id: int, text: str, reply_markup=None) -> None:
-    """Best-effort user notification; the chain never dies on a message."""
+    """Best-effort user notification; the run never dies on a message."""
     try:
         await bot.send_message(chat_id, text, reply_markup=reply_markup)
     except Exception as exc:  # noqa: BLE001

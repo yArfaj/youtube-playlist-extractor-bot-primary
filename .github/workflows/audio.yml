@@ -1,0 +1,61 @@
+# Converts one YouTube playlist to m4a files (the "convert to audio" button).
+# Dispatched by the bot (handlers/audio_handlers.py); never run by hand.
+#
+# YouTube bot-checks Vercel's and GitHub's addresses, so downloads go out
+# through a free Cloudflare WARP proxy with the newest yt-dlp and deno
+# (CLAUDE.md, "تنزيل مقاطع يوتيوب"). The job input is sealed
+# (utils/job_seal.py): the run logs are public.
+name: Audio job
+
+on:
+  workflow_dispatch:
+    inputs:
+      job: { required: true, type: string }
+
+run-name: Audio job
+
+permissions:
+  contents: read
+
+env:
+  JOB: ${{ inputs.job }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      # ~20 s to install and connect: runs in the background meanwhile.
+      - name: Start Cloudflare WARP (background)
+        run: nohup bash scripts/start_warp.sh > /tmp/warp.log 2>&1 &
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: denoland/setup-deno@v2
+        with: { deno-version: v2.x }
+      # YouTube changes weekly: always the newest yt-dlp.
+      - run: pip install -r requirements.txt && pip install -U "yt-dlp[default]"
+      - name: Wait for WARP
+        id: warp
+        run: |
+          for i in $(seq 1 120); do
+            if curl -s -m 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -q warp=on; then
+              echo "WARP ready after ${i}s"
+              echo "proxy=socks5://127.0.0.1:40000" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::warning::WARP did not connect; downloading without it"
+          cat /tmp/warp.log
+      - name: Convert the playlist and send the tracks
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          YTDLP_PROXY: ${{ steps.warp.outputs.proxy }}
+        run: python scripts/run_audio_job.py

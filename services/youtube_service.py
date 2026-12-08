@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -167,7 +168,7 @@ class YouTubeService:
     @classmethod
     def _build_ydl_options(cls, max_results: int) -> dict[str, Any]:
         """yt-dlp options tuned for fast, metadata-only playlist reads."""
-        return {
+        options: dict[str, Any] = {
             # "in_playlist" returns one shallow record per entry without
             # hitting every individual video page — much faster and avoids
             # rate-limiting on large playlists.
@@ -178,6 +179,11 @@ class YouTubeService:
             "ignoreerrors": True,
             "playlistend": max_results,
         }
+        # GitHub runners: YouTube bot-checks their addresses, WARP passes.
+        proxy = os.environ.get("YTDLP_PROXY")
+        if proxy:
+            options["proxy"] = proxy
+        return options
 
     @classmethod
     def _entry_to_video(cls, entry: dict[str, Any] | None) -> VideoInfo | None:
