@@ -131,7 +131,24 @@ async def handle_convert_callback(update: Update, context: ContextTypes.DEFAULT_
         logger.error("Invalid convert callback data: %r", query.data)
         return
     playlist_id, start_index = parsed
+    await start_audio_conversion(update, context, playlist_id, start_index)
 
+
+async def start_audio_conversion(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    playlist_id: str,
+    start_index: int,
+    *,
+    chosen_text: str | None = None,
+) -> None:
+    """Start converting from ``start_index`` (the callback is already answered).
+
+    The pressed message loses its buttons so a double-tap can't start two
+    runs; with ``chosen_text`` its text is replaced too (the links / audio
+    choice shown under a new playlist link).
+    """
+    query = update.callback_query
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
 
@@ -155,7 +172,10 @@ async def handle_convert_callback(update: Update, context: ContextTypes.DEFAULT_
 
     # Remove the button so a double-tap can't start two parallel runs.
     with contextlib.suppress(Exception):
-        await query.edit_message_reply_markup(reply_markup=None)
+        if chosen_text:
+            await query.edit_message_text(chosen_text)
+        else:
+            await query.edit_message_reply_markup(reply_markup=None)
 
     logger.info(
         "User %d requested audio conversion of %s from index %d",

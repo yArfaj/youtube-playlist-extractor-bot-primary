@@ -4,10 +4,12 @@ Responsibilities, in flow order:
 
 1. ``/start`` and ``/help`` reply with the welcome and help text.
 2. Text messages are scanned for a YouTube playlist URL; if one is found
-   the playlist is extracted and either sent immediately (small lists) or
-   surfaced as a range-selection keyboard (large lists).
-3. Callback queries from those buttons (``r:…`` for a range, ``a:…`` for
-   "all videos") drive subsequent sends.
+   the playlist is extracted and the user picks what they want
+   (``k:…``): the links (sent at once for small lists, or a
+   range-selection keyboard for large ones) or m4a audio files
+   (``handlers.audio_handlers``).
+3. Callback queries from the range buttons (``r:…`` for a range, ``a:…``
+   for "all videos") drive subsequent sends.
 
 The handlers are deliberately **stateless**: callback buttons carry the
 playlist ID itself (not a pointer to in-memory session data), and a button
@@ -44,7 +46,7 @@ from config.constants import (
     RANGE_SIZE,
     Messages,
 )
-from handlers.audio_handlers import build_convert_keyboard
+from handlers.audio_handlers import build_convert_keyboard, start_audio_conversion
 from handlers.callback_codec import (
     encode_indexed,
     encode_plain,
@@ -76,10 +78,15 @@ logger = logging.getLogger(__name__)
 # Callback-data prefixes (kept short to stay under Telegram's 64-byte cap).
 _RANGE_PREFIX = "r"
 _ALL_PREFIX = "a"
+_CHOICE_PREFIX = "k"
+# The choice buttons' index: what the user wants from the playlist.
+_CHOICE_LINKS = 0
+_CHOICE_AUDIO = 1
 
 # Pattern strings exported for registration with CallbackQueryHandler.
 RANGE_CALLBACK_PATTERN = indexed_pattern(_RANGE_PREFIX)
 ALL_CALLBACK_PATTERN = plain_pattern(_ALL_PREFIX)
+CHOICE_CALLBACK_PATTERN = indexed_pattern(_CHOICE_PREFIX)
 
 
 def _keyboard_fits_callback_limit(playlist_id: str, num_chunks: int) -> bool:
@@ -191,16 +198,76 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     total = len(videos)
+    keyboard = _choice_keyboard(playlist_id)
+    if keyboard is None:
+        # An exotic ID too long for buttons: the links, as before.
+        await _deliver_links(status.edit_text, update.effective_chat, videos, playlist_id)
+        return
+    # Ask once: the links, or the whole list as audio files.
+    await status.edit_text(Messages.PLAYLIST_CHOICE_PROMPT.format(total), reply_markup=keyboard)
+
+
+async def handle_choice_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle the links / audio choice shown under a new playlist link."""
+    query = update.callback_query
+    await query.answer()
+
+    parsed = parse_indexed(query.data, _CHOICE_PREFIX)
+    if parsed is None:
+        logger.error("Invalid choice callback data: %r", query.data)
+        return
+    playlist_id, choice = parsed
+
+    videos = await _reload_playlist(query, playlist_id)
+    if videos is None:
+        return
+    total = len(videos)
+
+    if choice == _CHOICE_AUDIO:
+        await start_audio_conversion(
+            update, context, playlist_id, 0, chosen_text=Messages.CHOSEN_AUDIO.format(total)
+        )
+        return
+
+    # The choice stays readable above what follows; the buttons go.
+    await query.edit_message_text(Messages.CHOSEN_LINKS.format(total))
+    await _deliver_links(
+        update.effective_chat.send_message, update.effective_chat, videos, playlist_id
+    )
+
+
+def _choice_keyboard(playlist_id: str) -> InlineKeyboardMarkup | None:
+    """The two buttons: links or audio (``None`` if the ID can't fit)."""
+    links = encode_indexed(_CHOICE_PREFIX, _CHOICE_LINKS, playlist_id)
+    audio = encode_indexed(_CHOICE_PREFIX, _CHOICE_AUDIO, playlist_id)
+    if not fits_limit(audio):
+        return None
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(Messages.CHOICE_LINKS_BUTTON, callback_data=links)],
+            [InlineKeyboardButton(Messages.CHOICE_AUDIO_BUTTON, callback_data=audio)],
+        ]
+    )
+
+
+async def _deliver_links(say, chat: Chat, videos: list[VideoInfo], playlist_id: str) -> None:
+    """Send the links: all at once for small lists, else the range keyboard.
+
+    ``say`` posts the status line (edit the status message, or send anew).
+    """
+    total = len(videos)
     num_chunks = (total + RANGE_SIZE - 1) // RANGE_SIZE  # ceil div
     if total > RANGE_SIZE and _keyboard_fits_callback_limit(playlist_id, num_chunks):
         # Large playlist — let the user pick a chunk.
-        await status.edit_text(Messages.RANGE_SELECTION_PROMPT.format(total))
-        await _send_range_selection_keyboard(update.effective_chat, playlist_id, total)
+        await say(
+            Messages.RANGE_SELECTION_PROMPT.format(total),
+            reply_markup=InlineKeyboardMarkup(_build_range_keyboard(playlist_id, total)),
+        )
     else:
         # Small playlist (or an exotic ID too long for buttons) — send
         # everything right away.
-        await status.edit_text(Messages.FOUND_VIDEOS_SENDING.format(total))
-        await _send_video_range(update.effective_chat, videos, 0, total, playlist_id)
+        await say(Messages.FOUND_VIDEOS_SENDING.format(total))
+        await _send_video_range(chat, videos, 0, total, playlist_id)
 
 
 async def handle_range_callback(update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:

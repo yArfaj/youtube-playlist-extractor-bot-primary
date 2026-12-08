@@ -33,9 +33,11 @@ from handlers.merge_handlers import (
 )
 from handlers.telegram_handlers import (
     ALL_CALLBACK_PATTERN,
+    CHOICE_CALLBACK_PATTERN,
     RANGE_CALLBACK_PATTERN,
     error_handler,
     handle_all_callback,
+    handle_choice_callback,
     handle_message,
     handle_range_callback,
     help_command,
@@ -102,6 +104,9 @@ def build_application(token: str) -> Application:
         CallbackQueryHandler(handle_menu_callback, pattern=MENU_CALLBACK_PATTERN)
     )
     application.add_handler(CallbackQueryHandler(handle_all_callback, pattern=ALL_CALLBACK_PATTERN))
+    application.add_handler(
+        CallbackQueryHandler(handle_choice_callback, pattern=CHOICE_CALLBACK_PATTERN)
+    )
     application.add_handler(
         CallbackQueryHandler(handle_merge_callback, pattern=MERGE_CALLBACK_PATTERN)
     )
