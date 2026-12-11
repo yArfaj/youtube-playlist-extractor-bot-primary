@@ -39,7 +39,9 @@ from handlers.video_handlers import (
     edit_status,
     failure_text,
     process_video,
+    remember_source,
     send_result,
+    source_details,
 )
 from services import mtproto_service
 from services.video_chunks import (
@@ -182,6 +184,9 @@ async def prepare(bot: Bot, job: VideoJob, on_status=None) -> list[int]:
                     "chunks": chunked.to_dict(),
                     "status_message_id": status.message_id,
                     "source_size": source_size,
+                    # The YouTube title/channel/streams, for the caption
+                    # the ``finish`` runner writes (the job file is sealed).
+                    "source": source_details(job.file_id),
                 }
             ),
             encoding="utf-8",
@@ -205,6 +210,7 @@ async def finish(bot: Bot) -> None:
     """Stage 4: join the chunks, add the sound and send the result."""
     data = load_job_file()
     job = VideoJob.from_mapping(data["job"])
+    remember_source(job.file_id, data.get("source"))
     chunked = ChunkJob.from_dict(data["chunks"])
     status = _status_message(bot, data)
     try:

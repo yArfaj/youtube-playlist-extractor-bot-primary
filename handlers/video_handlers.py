@@ -75,7 +75,12 @@ from config.constants import (
 )
 from handlers.callback_codec import encode_plain, parse_plain, plain_pattern
 from services import cookie_store, mtproto_service, youtube_download
-from services.video_speed_service import VideoSpeedError, probe, video_speed_service
+from services.video_speed_service import (
+    VideoProbe,
+    VideoSpeedError,
+    probe,
+    video_speed_service,
+)
 from services.youtube_download import QUALITY_CHOICES, YouTubeDownloadError
 from utils import github_dispatch
 from utils.self_invoke import can_self_invoke, fire_and_forget_json
@@ -1219,7 +1224,15 @@ async def run_video_job(bot: Bot, job: VideoJob) -> None:
             out = Path(tmp) / "output.mp4"
 
             await asyncio.wait_for(
-                _download(bot, job.chat_id, job.message_id, job.file_id, src, use_mtproto),
+                _download(
+                    bot,
+                    job.chat_id,
+                    job.message_id,
+                    job.file_id,
+                    src,
+                    use_mtproto,
+                    av1=job.is_download_only,
+                ),
                 timeout=VIDEO_TRANSFER_TIMEOUT_SECONDS,
             )
 
@@ -1269,13 +1282,114 @@ async def process_video(job: VideoJob, src: Path, out: Path) -> int:
     return await video_speed_service.change_speed(src, out, job.speed, original=original)
 
 
-def result_caption(job: VideoJob, source_size: int, size: int) -> str:
-    """The caption of the finished video (compression: before → after sizes)."""
-    title = _titles.get(job.file_id, "")
-    title_line = f"🎬 {title[:200]}\n" if title else ""
+# Codec names as people know them (yt-dlp / ffmpeg ids → label).
+_CODEC_NAMES = {
+    "av01": "AV1",
+    "av1": "AV1",
+    "avc1": "H.264",
+    "h264": "H.264",
+    "vp09": "VP9",
+    "vp9": "VP9",
+    "hevc": "H.265",
+    "hvc1": "H.265",
+    "mp4a": "AAC",
+    "aac": "AAC",
+    "opus": "Opus",
+}
+# Telegram's caption limit (characters).
+_CAPTION_LIMIT = 1024
+
+
+def _codec_name(codec: str) -> str:
+    key = codec.split(".")[0].lower()
+    return _CODEC_NAMES.get(key, key.upper())
+
+
+def _picture_text(height: int, fps: float, codec: str) -> str:
+    parts = [f"{height}p" if height else "", Messages.CAPTION_FPS.format(round(fps)) if fps else ""]
+    parts.append(_codec_name(codec) if codec else "")
+    return " · ".join(part for part in parts if part)
+
+
+def _sound_text(details: dict) -> str:
+    channels = int(details.get("channels") or 0)
+    layout = (
+        Messages.CAPTION_MONO
+        if channels == 1
+        else Messages.CAPTION_SURROUND.format(channels)
+        if channels > 2
+        else Messages.CAPTION_STEREO
+    )
+    kbps = Messages.CAPTION_KBPS.format(details["abr"]) if details.get("abr") else ""
+    parts = [_codec_name(details.get("acodec") or ""), kbps, layout]
+    return " · ".join(part for part in parts if part)
+
+
+def result_caption(
+    job: VideoJob, source_size: int, size: int, output: VideoProbe | None = None
+) -> str:
+    """The caption of the finished video, all plain text.
+
+    A YouTube video starts with its title exactly as on YouTube, a blank
+    line and the channel (as the playlist's audio files do). Then every
+    result says what it is: picture (height, frame rate, codec), sound
+    for a video sent as downloaded, size and length.
+    """
+    source = _sources.get(job.file_id) or {}
+    header = ""
+    if source.get("title"):
+        header = source["title"].strip()
+        if source.get("channel"):
+            header += "\n\n" + source["channel"].strip()
+        header += "\n\n"
+    output = output or VideoProbe()
+    file_line = Messages.CAPTION_FILE.format(_fmt_mb(size), _fmt_time(round(output.duration)))
     if job.is_download_only:
-        return f"{title_line}{job.text('DONE_CAPTION')} — {_fmt_mb(size)} ميجا"
-    caption = title_line + job.text("DONE_CAPTION")
+        lines = [
+            Messages.CAPTION_YOUTUBE_AS_IS,
+            Messages.CAPTION_PICTURE.format(
+                _picture_text(
+                    source.get("height") or output.height,
+                    source.get("fps") or output.fps,
+                    source.get("vcodec") or output.video_codec,
+                )
+            ),
+        ]
+        if source.get("acodec"):
+            lines.append(Messages.CAPTION_SOUND.format(_sound_text(source)))
+        lines.append(file_line)
+        return _fit_caption(header, "\n".join(lines))
+    details = []
+    if source:
+        details.append(
+            Messages.CAPTION_YOUTUBE_SOURCE.format(
+                _picture_text(
+                    source.get("height", 0), source.get("fps", 0), source.get("vcodec", "")
+                )
+            )
+        )
+    details.append(
+        Messages.CAPTION_PICTURE.format(
+            _picture_text(min(output.width, output.height), output.fps, output.video_codec)
+        )
+    )
+    details.append(file_line)
+    return _fit_caption(
+        header, _operation_caption(job, source_size, size) + "\n" + "\n".join(details)
+    )
+
+
+def _fit_caption(header: str, body: str) -> str:
+    """``header`` + ``body`` within Telegram's limit (the title gives way)."""
+    room = _CAPTION_LIMIT - len(body)
+    if len(header) > room:
+        header = header[: max(0, room - 3)].rstrip() + "…\n\n" if room > 3 else ""
+    return header + body
+
+
+def _operation_caption(job: VideoJob, source_size: int, size: int) -> str:
+    """What was done (compression: before → after sizes), and the quality."""
+    caption = job.text("DONE_CAPTION")
     if job.is_combo:
         saved = round(100 * (1 - size / source_size)) if source_size else 0
         template = Messages.COMBO_SIZE_LINE if saved > 0 else Messages.COMBO_SIZE_LINE_NO_SAVING
@@ -1292,6 +1406,16 @@ def result_caption(job: VideoJob, source_size: int, size: int) -> str:
     return f"{caption}\n{job.quality_tag}"
 
 
+def source_details(file_id: str) -> dict | None:
+    """The YouTube details kept for ``file_id`` (chunk jobs carry them along)."""
+    return _sources.get(file_id)
+
+
+def remember_source(file_id: str, details: dict | None) -> None:
+    if details:
+        _sources[file_id] = details
+
+
 async def send_result(
     bot: Bot,
     job: VideoJob,
@@ -1306,13 +1430,14 @@ async def send_result(
     if size > upload_limit:
         raise VideoSpeedError(f"output too large to upload ({size} bytes)")
     await _edit(status, job.text("UPLOADING"))
+    output = await probe(out)
     result_id = await asyncio.wait_for(
         _upload(
             bot,
             job.chat_id,
             job.message_id,
             out,
-            result_caption(job, source_size, size),
+            result_caption(job, source_size, size, output),
             use_mtproto,
             (job.output_duration, job.width, job.height),
         ),
@@ -1328,7 +1453,15 @@ async def send_result(
 async def download_source(bot: Bot, job: VideoJob, dest: Path, use_mtproto: bool) -> None:
     """Fetch the user's video for ``job`` into ``dest``."""
     await asyncio.wait_for(
-        _download(bot, job.chat_id, job.message_id, job.file_id, dest, use_mtproto),
+        _download(
+            bot,
+            job.chat_id,
+            job.message_id,
+            job.file_id,
+            dest,
+            use_mtproto,
+            av1=job.is_download_only,
+        ),
         timeout=VIDEO_TRANSFER_TIMEOUT_SECONDS,
     )
 
@@ -1339,13 +1472,27 @@ async def edit_status(message: Message, text: str, html_mode: bool = False) -> N
 
 
 async def _download(
-    bot: Bot, chat_id: int, message_id: int, file_id: str, dest: Path, use_mtproto: bool
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    file_id: str,
+    dest: Path,
+    use_mtproto: bool,
+    *,
+    av1: bool = False,
 ) -> None:
-    """Fetch the video of message ``message_id`` into ``dest``."""
+    """Fetch the video of message ``message_id`` into ``dest``.
+
+    ``av1``: a YouTube video sent as it is (no operation) comes as
+    YouTube's AV1 copy — about half the size of its H.264 copy and
+    clearly sharper — while every edited one keeps the H.264 source.
+    """
     if youtube_download.parse_source(file_id):
         # A YouTube link: download it (private chats: chat id = user id).
         max_bytes = MTPROTO_MAX_FILE_BYTES if use_mtproto else BOT_API_MAX_UPLOAD_BYTES
-        _titles[file_id] = await youtube_download.download_source(file_id, dest, max_bytes, chat_id)
+        _sources[file_id] = await youtube_download.download_source(
+            file_id, dest, max_bytes, chat_id, av1=av1
+        )
         return
     if use_mtproto:
         await mtproto_service.download_message_media(chat_id, message_id, dest)
@@ -1354,8 +1501,8 @@ async def _download(
     await tg_file.download_to_drive(dest, read_timeout=VIDEO_TRANSFER_TIMEOUT_SECONDS)
 
 
-# YouTube titles of the sources downloaded in this process (for captions).
-_titles: dict[str, str] = {}
+# YouTube details of the sources downloaded in this process (captions).
+_sources: dict[str, dict] = {}
 
 
 def _fmt_mb(size: int) -> str:

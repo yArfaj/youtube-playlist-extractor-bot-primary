@@ -209,6 +209,7 @@ async def send_video(
         supports_streaming=True,
         attributes=attributes,
         mime_type="video/mp4",
+        parse_mode=None,  # plain text: a YouTube title may hold * or _
     )
     return message.id
 

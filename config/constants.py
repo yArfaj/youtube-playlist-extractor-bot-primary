@@ -506,6 +506,17 @@ class Messages:
     YOUTUBE_PROCESSING = "⚙️ جارٍ تجهيز المقطع ({}p)..."
     YOUTUBE_UPLOADING = "📤 جارٍ إرسال المقطع إليك ({}p)..."
     YOUTUBE_DONE_CAPTION = "📥 من يوتيوب — حتى {}p"
+    # The details lines under every finished video (plain text).
+    CAPTION_YOUTUBE_AS_IS = "📥 تنزيل من يوتيوب كما هو، بلا إعادة ترميز"
+    CAPTION_YOUTUBE_SOURCE = "📥 المصدر: يوتيوب {}"
+    CAPTION_PICTURE = "🎞️ الصورة: {}"
+    CAPTION_SOUND = "🔊 الصوت: {}"
+    CAPTION_FILE = "📦 الحجم: {} ميجا · ⏱️ المدة: {}"
+    CAPTION_FPS = "{} إطاراً/ث"
+    CAPTION_KBPS = "{} كيلوبت/ث"
+    CAPTION_STEREO = "ستيريو"
+    CAPTION_MONO = "أحادي"
+    CAPTION_SURROUND = "{} قنوات"
     YOUTUBE_FAILED = "❌ نعتذر، تعذر تنزيل المقطع ({}p). نرجو المحاولة مرة أخرى بعد قليل."
     # HTML; {} is YouTube's own reason.
     YOUTUBE_BLOCKED = (
