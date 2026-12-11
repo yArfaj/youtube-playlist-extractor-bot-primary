@@ -1332,8 +1332,9 @@ def result_caption(
 
     A YouTube video starts with its title exactly as on YouTube, a blank
     line and the channel (as the playlist's audio files do). Then every
-    result says what it is: picture (height, frame rate, codec), sound
-    for a video sent as downloaded, size and length.
+    choice the user made (quality, trim, speed, compression, output
+    format), then what came out: picture, sound when sent as downloaded,
+    size (before → after) and length.
     """
     source = _sources.get(job.file_id) or {}
     header = ""
@@ -1343,40 +1344,83 @@ def result_caption(
             header += "\n\n" + source["channel"].strip()
         header += "\n\n"
     output = output or VideoProbe()
-    file_line = Messages.CAPTION_FILE.format(_fmt_mb(size), _fmt_time(round(output.duration)))
+    body = "\n".join(
+        [Messages.CAPTION_CHOICES, *_choice_lines(job), "", Messages.CAPTION_RESULT]
+        + _result_lines(job, source, output, source_size, size)
+    )
+    return _fit_caption(header, body)
+
+
+def _choice_lines(job: VideoJob) -> list[str]:
+    """Every option picked for ``job``, one per line, in the order they run."""
+    lines = []
+    if job.youtube:
+        lines.append(Messages.CAPTION_CHOICE_QUALITY.format(job.youtube[1]))
     if job.is_download_only:
-        lines = [
-            Messages.CAPTION_YOUTUBE_AS_IS,
-            Messages.CAPTION_PICTURE.format(
-                _picture_text(
-                    source.get("height") or output.height,
-                    source.get("fps") or output.fps,
-                    source.get("vcodec") or output.video_codec,
-                )
-            ),
-        ]
+        lines.append(Messages.CAPTION_CHOICE_DOWNLOAD_ONLY)
+        return lines
+    if job.has_trim:
+        lines.append(Messages.CAPTION_CHOICE_TRIM.format(job.range_label))
+    if job.has_speed:
+        lines.append(Messages.CAPTION_CHOICE_SPEED.format(f"{job.speed:g}"))
+    if job.is_compress:
+        lines.append(Messages.CAPTION_CHOICE_COMPRESS.format(_compress_choice(job)))
+    lines.append(
+        Messages.CAPTION_CHOICE_FORMAT.format(
+            Messages.CAPTION_FORMAT_ORIGINAL if job.original else Messages.CAPTION_FORMAT_CAR
+        )
+    )
+    return lines
+
+
+def _compress_choice(job: VideoJob) -> str:
+    """The compression picked, with the size it aims at."""
+    if job.share_bp:
+        return Messages.CAPTION_COMPRESS_AGAIN.format(round(100 - job.share_bp / 100))
+    if job.is_max_compress:
+        return Messages.CAPTION_COMPRESS_MAX
+    if job.is_smart_compress:
+        return Messages.CAPTION_COMPRESS_SMART
+    return Messages.CAPTION_COMPRESS_STRONG
+
+
+def _result_lines(
+    job: VideoJob, source: dict, output: VideoProbe, source_size: int, size: int
+) -> list[str]:
+    """What came out: source (YouTube), picture, sound, size and length."""
+    lines = []
+    if job.is_download_only:
+        picture = _picture_text(
+            source.get("height") or min(output.width, output.height),
+            source.get("fps") or output.fps,
+            source.get("vcodec") or output.video_codec,
+        )
+        lines.append(Messages.CAPTION_PICTURE.format(picture))
         if source.get("acodec"):
             lines.append(Messages.CAPTION_SOUND.format(_sound_text(source)))
-        lines.append(file_line)
-        return _fit_caption(header, "\n".join(lines))
-    details = []
+        lines.append(Messages.CAPTION_FILE.format(_fmt_mb(size), _fmt_time(round(output.duration))))
+        return lines
     if source:
-        details.append(
+        lines.append(
             Messages.CAPTION_YOUTUBE_SOURCE.format(
                 _picture_text(
                     source.get("height", 0), source.get("fps", 0), source.get("vcodec", "")
                 )
             )
         )
-    details.append(
+    lines.append(
         Messages.CAPTION_PICTURE.format(
             _picture_text(min(output.width, output.height), output.fps, output.video_codec)
         )
     )
-    details.append(file_line)
-    return _fit_caption(
-        header, _operation_caption(job, source_size, size) + "\n" + "\n".join(details)
+    saved = round(100 * (1 - size / source_size)) if source_size else 0
+    sizes = (
+        Messages.CAPTION_SIZES_SAVED.format(_fmt_mb(source_size), _fmt_mb(size), saved)
+        if saved > 0
+        else Messages.CAPTION_SIZES.format(_fmt_mb(source_size), _fmt_mb(size))
     )
+    lines.append(Messages.CAPTION_SIZE_DURATION.format(sizes, _fmt_time(round(output.duration))))
+    return lines
 
 
 def _fit_caption(header: str, body: str) -> str:
@@ -1385,25 +1429,6 @@ def _fit_caption(header: str, body: str) -> str:
     if len(header) > room:
         header = header[: max(0, room - 3)].rstrip() + "…\n\n" if room > 3 else ""
     return header + body
-
-
-def _operation_caption(job: VideoJob, source_size: int, size: int) -> str:
-    """What was done (compression: before → after sizes), and the quality."""
-    caption = job.text("DONE_CAPTION")
-    if job.is_combo:
-        saved = round(100 * (1 - size / source_size)) if source_size else 0
-        template = Messages.COMBO_SIZE_LINE if saved > 0 else Messages.COMBO_SIZE_LINE_NO_SAVING
-        caption = f"{caption}\n{template.format(_fmt_mb(source_size), _fmt_mb(size), saved)}"
-    elif job.is_compress:
-        # Always sent, even when the source was already efficient.
-        saved = round(100 * (1 - size / source_size)) if source_size else 0
-        template = (
-            Messages.COMPRESS_DONE_CAPTION
-            if saved > 0
-            else Messages.COMPRESS_DONE_CAPTION_NO_SAVING
-        )
-        caption = template.format(_fmt_mb(source_size), _fmt_mb(size), saved)
-    return f"{caption}\n{job.quality_tag}"
 
 
 def source_details(file_id: str) -> dict | None:
